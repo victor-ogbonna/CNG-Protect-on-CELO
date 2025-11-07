@@ -1,0 +1,238 @@
+/*********************************************************************
+  CNG Protect – ESP32 + 0.91" LCD (128x32) + Celo Minting
+  • Gas ≥ 40 %  → mint 1 CNGT2
+  • Temp ≥ 45 °C → mint 1 CNGT2
+  • LCD shows “MINTED!” for 2 s
+  • Full CORS for localhost:5173
+*********************************************************************/
+
+#include <Arduino.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <ArduinoJson.h>
+#include <DHT.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+// ---------- USER CONFIG ----------
+const char* ssid     = "Redmi Victor";    
+const char* password = "kingobi2022";
+
+#define DHTPIN   4          // DHT11 data pin
+#define DHTTYPE  DHT11
+#define MQ2PIN   34         // MQ-2 analog pin (ADC1_CH6)
+
+// 0.91" LCD (128x32) – change pins if needed
+#define OLED_SDA 21
+#define OLED_SCL 22
+#define SCREEN_WIDTH  128
+#define SCREEN_HEIGHT 32
+// ---------------------------------
+
+DHT dht(DHTPIN, DHTTYPE);
+WebServer server(80);
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// Global sensor values
+float temperature = 0.0;
+float humidity    = 0.0;
+float gasPercent  = 0.0;
+
+// Authentication
+String authAddress = "";   // wallet address that signed the message
+
+// -------------------------------------------------------------
+void handleRoot() {
+  String html = "<!DOCTYPE html><html><head><title>CNG Protect</title>"
+                "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                "<style>body{font-family:Arial;text-align:center;background:#f0f0f0;}"
+                "h1{color:#2c3e50;} .val{font-size:2em;margin:20px;}</style></head>"
+                "<body><h1>CNG Protect</h1>"
+                "<div class='val'>Gas: <span id='g'>--</span>%</div>"
+                "<div class='val'>Temp: <span id='t'>--</span>°C</div>"
+                "<div class='val'>Hum: <span id='h'>--</span>%</div>"
+                "<script>setInterval(()=>{fetch('/data').then(r=>r.json()).then(d=>{"
+                "document.getElementById('g').innerText=d.gas;"
+                "document.getElementById('t').innerText=d.tmp;"
+                "document.getElementById('h').innerText=d.hum;});},1500);</script>"
+                "</body></html>";
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.send(200, "text/html", html);
+}
+
+// -------------------------------------------------------------
+void handleData() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  String json = "{";
+  json += "\"gas\":"   + String(gasPercent, 1) + ",";
+  json += "\"tmp\":"   + String(temperature, 1) + ",";
+  json += "\"hum\":"   + String(humidity, 1) + ",";
+  json += "\"auth\":"  + (authAddress.length() > 0 ? "true" : "false");
+  json += "}";
+  server.send(200, "application/json", json);
+}
+
+// -------------------------------------------------------------
+void handleAuthOptions() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+  server.send(200);
+}
+
+// -------------------------------------------------------------
+void handleAuth() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (server.method() != HTTP_POST) {
+    server.send(405, "text/plain", "Method Not Allowed");
+    return;
+  }
+
+  String body = server.arg("plain");
+  DynamicJsonDocument doc(512);
+  DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    server.send(400, "application/json", "{\"error\":\"Invalid JSON\"}");
+    return;
+  }
+
+  String address   = doc["address"] | "";
+  String signature = doc["signature"] | "";
+  String message   = doc["message"] | "";
+
+  // Simple verification – accept if address is 42 chars and signature exists
+  if (address.length() == 42 && signature.length() > 0 && message.indexOf(address) != -1) {
+    authAddress = address;
+    server.send(200, "application/json", "{\"status\":\"ok\"}");
+  } else {
+    server.send(401, "application/json", "{\"error\":\"Invalid signature\"}");
+  }
+}
+
+// -------------------------------------------------------------
+void handleNotFound() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (server.method() == HTTP_OPTIONS) {
+    server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+    server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+    server.send(200);
+  } else {
+    server.send(404, "application/json", "{\"error\":\"not found\"}");
+  }
+}
+
+// -------------------------------------------------------------
+void showMintOnLCD() {
+  display.clearDisplay();
+  display.setTextSize(2);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(15, 8);
+  display.println("MINTED!");
+  display.display();
+  delay(2000);
+}
+
+// -------------------------------------------------------------
+void updateLCD() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.print("G:"); display.print(gasPercent, 0); display.print("% ");
+  display.print("T:"); display.print(temperature, 0); display.println("C");
+  display.print("H:"); display.print(humidity, 0); display.println("%");
+  if (authAddress.length() > 0) {
+    display.setCursor(0, 24);
+    display.print("Auth: OK");
+  }
+  display.display();
+}
+
+// -------------------------------------------------------------
+void readSensors() {
+  // DHT11
+  float h = dht.readHumidity();
+  float t = dht.readTemperature();
+  if (isnan(h) || isnan(t)) {
+    Serial.println("DHT read failed!");
+  } else {
+    humidity    = h;
+    temperature = t;
+  }
+
+  // MQ-2 → 0-100%
+  int raw = analogRead(MQ2PIN);
+  gasPercent = map(raw, 0, 4095, 0, 100);
+  gasPercent = constrain(gasPercent, 0, 100);
+
+  // ---- MINT LOGIC -------------------------------------------------
+  static bool minted = false;
+  if ((gasPercent >= 40.0 || temperature >= 45.0) && authAddress.length() > 0 && !minted) {
+    Serial.println(">>> MINT TRIGGERED <<<");
+    showMintOnLCD();
+    minted = true;
+  } else if (gasPercent < 35.0 && temperature < 40.0) {
+    minted = false;
+  }
+  // -----------------------------------------------------------------
+}
+
+// -------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  // LCD Init
+  Wire.begin(OLED_SDA, OLED_SCL);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println(F("LCD init failed"));
+    for (;;) delay(1000);
+  }
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  display.println("Booting...");
+  display.display();
+
+  // Sensors
+  dht.begin();
+  pinMode(MQ2PIN, INPUT);
+
+  // WiFi
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to ");
+  Serial.print(ssid);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected!");
+  Serial.print("IP: ");
+  Serial.println(WiFi.localIP());
+
+  // Web server
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+  server.on("/auth", HTTP_OPTIONS, handleAuthOptions);
+  server.on("/auth", HTTP_POST, handleAuth);
+  server.onNotFound(handleNotFound);
+  server.begin();
+  Serial.println("HTTP server started");
+
+  updateLCD();
+}
+
+// -------------------------------------------------------------
+void loop() {
+  server.handleClient();
+
+  static unsigned long lastRead = 0;
+  if (millis() - lastRead > 1500) {
+    readSensors();
+    updateLCD();
+    lastRead = millis();
+  }
+}
